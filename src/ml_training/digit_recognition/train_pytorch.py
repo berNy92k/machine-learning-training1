@@ -3,7 +3,7 @@ import torch
 from sklearn import datasets
 from sklearn.model_selection import train_test_split
 from torch import nn
-from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data import DataLoader, Dataset, TensorDataset
 
 # Ziarno losowości: sieć startuje z losowych wag, a dzięki temu wyniki są powtarzalne.
 SEED = 42
@@ -66,32 +66,40 @@ train_data = TensorDataset(torch.from_numpy(X_train), torch.from_numpy(y_train))
 train_loader = DataLoader(train_data, batch_size=32, shuffle=True)
 # Miara błędu: im mniejsze prawdopodobieństwo sieć daje dobrej cyfrze, tym większy błąd.
 loss_fn = nn.CrossEntropyLoss()
-# Adam to algorytm, który poprawia wagi. lr (learning rate) to wielkość kroku.
-optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
 
-# Uczenie: 30 przejść przez cały zbiór train. W Keras tę pętlę zastępuje model.fit().
-for epoch in range(30):
+
+# Uczenie sieci. W Keras całą tę funkcję zastępuje model.fit().
+def train(model, loader, epochs):
+    # Adam to algorytm, który poprawia wagi. lr (learning rate) to wielkość kroku.
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
     # Tryb uczenia: włącza Dropout.
     model.train()
-    # Tu sumujemy błąd z całej epoki, żeby go na końcu wypisać.
-    total_loss = 0.0
-    # Bierzemy kolejne paczki: 45 na epokę.
-    for X_batch, y_batch in train_loader:
-        # 1. Zerujemy gradienty z poprzedniej paczki, bo PyTorch domyślnie je sumuje.
-        optimizer.zero_grad()
-        # 2. Sieć zgaduje cyfry, a loss_fn liczy, jak bardzo się pomyliła.
-        loss = loss_fn(model(X_batch), y_batch)
-        # 3. Liczymy gradienty, czyli w którą stronę zmienić każdą wagę, żeby błąd zmalał.
-        loss.backward()
-        # 4. Poprawiamy wagi o mały krok.
-        optimizer.step()
-        # loss to średnia z paczki, więc mnożymy ją przez liczbę obrazków (ostatnia paczka jest mniejsza).
-        total_loss += loss.item() * len(X_batch)
-    # Średni błąd w epoce. Powinien z czasem maleć.
-    print(f"Epoch {epoch + 1}/30: loss {total_loss / len(train_data):.4f}")
+    # Jedna epoka to jedno przejście przez cały zbiór train.
+    for epoch in range(epochs):
+        # Tu sumujemy błąd z całej epoki, żeby go na końcu wypisać.
+        total_loss = 0.0
+        # Bierzemy kolejne paczki: 45 na epokę.
+        for X_batch, y_batch in loader:
+            # 1. Zerujemy gradienty z poprzedniej paczki, bo PyTorch domyślnie je sumuje.
+            optimizer.zero_grad()
+            # 2. Sieć zgaduje cyfry, a loss_fn liczy, jak bardzo się pomyliła.
+            loss = loss_fn(model(X_batch), y_batch)
+            # 3. Liczymy gradienty, czyli w którą stronę zmienić każdą wagę, żeby błąd zmalał.
+            loss.backward()
+            # 4. Poprawiamy wagi o mały krok.
+            optimizer.step()
+            # loss to średnia z paczki, więc mnożymy ją przez liczbę obrazków (ostatnia paczka jest mniejsza).
+            total_loss += loss.item() * len(X_batch)
+        # Średni błąd w epoce. Powinien z czasem maleć. Wypisujemy go co 10 epok.
+        if (epoch + 1) % 10 == 0:
+            print(f"Epoch {epoch + 1}/{epochs}: loss {total_loss / len(loader.dataset):.4f}")
 
 
-def accuracy(X, y):
+# Uczymy pierwszą sieć na zwykłych, wyśrodkowanych cyfrach.
+train(model, train_loader, epochs=30)
+
+
+def accuracy(model, X, y):
     # Tryb sprawdzania: wyłącza Dropout.
     model.eval()
     # Nie uczymy się tutaj, więc gradienty są niepotrzebne. Oszczędza to czas i pamięć.
@@ -112,11 +120,48 @@ def shift_images(X, dx=0, dy=0):
 
 
 # Wynik na danych, które sieć widziała (train), i na nowych (test).
-print(f"Accuracy train: {accuracy(X_train, y_train):.3f}")
-print(f"Accuracy test: {accuracy(X_test, y_test):.3f}")
+print(f"Accuracy train: {accuracy(model, X_train, y_train):.3f}")
+print(f"Accuracy test: {accuracy(model, X_test, y_test):.3f}")
 
-# Sprawdzamy cyfry przesunięte w poziomie i w pionie. Sieć nie widziała takich w treningu.
+
+# AUGMENTACJA: uczymy drugą sieć na cyfrach losowo przesuwanych na bieżąco.
+# Inaczej niż w train_tensorflow.py nie robimy 25 kopii przed uczeniem. Obrazków jest nadal 1437,
+# ale za każdym razem, gdy sieć po któryś sięga, dostaje go w nowym, wylosowanym położeniu.
+
+
+# Dataset mówi PyTorchowi, skąd brać dane. Potrzebuje trzech metod: __init__, __len__ i __getitem__.
+class RandomShiftDigits(Dataset):
+    def __init__(self, X, y):
+        # Raz doklejamy czarną ramkę 2 pikseli z każdej strony: 8x8 -> 12x12.
+        self.X = torch.from_numpy(np.pad(X, ((0, 0), (0, 0), (2, 2), (2, 2))))
+        self.y = torch.from_numpy(y)
+
+    def __len__(self):
+        # Liczba obrazków w zbiorze.
+        return len(self.X)
+
+    def __getitem__(self, i):
+        # DataLoader wywołuje tę metodę dla każdego obrazka w każdej epoce.
+        # Losujemy, od którego wiersza i kolumny zacząć okno 8x8: od 0 do 4, gdzie 2 to środek (bez przesunięcia).
+        top, left = torch.randint(0, 5, (2,)).tolist()
+        # Wycinamy okno. Odpowiedź się nie zmienia, bo przesunięta trójka to nadal trójka.
+        return self.X[i, :, top : top + 8, left : left + 8], self.y[i]
+
+
+# Przesuwamy tylko train. Danych testowych nie używamy w nauce.
+aug_loader = DataLoader(RandomShiftDigits(X_train, y_train), batch_size=32, shuffle=True)
+
+# Nowa sieć o tej samej budowie, z nowymi losowymi wagami. Pierwsza zostaje do porównania.
+aug_model = DigitCNN()
+# Więcej epok niż wcześniej, bo w jednej epoce sieć widzi każdą cyfrę tylko w jednym z 25 położeń.
+train(aug_model, aug_loader, epochs=100)
+
+# Porównujemy obie sieci na tych samych cyfrach testowych.
+print(f"Test: without augmentation {accuracy(model, X_test, y_test):.3f}, with augmentation {accuracy(aug_model, X_test, y_test):.3f}")
+
 for shift in [-2, -1, 1, 2]:
-    horizontal = accuracy(shift_images(X_test, dx=shift), y_test)
-    vertical = accuracy(shift_images(X_test, dy=shift), y_test)
-    print(f"Shift {shift:+d}: horizontal {horizontal:.3f}, vertical {vertical:.3f}")
+    # Te same cyfry przesunięte w poziomie i w pionie.
+    for name, X_shifted in [("Horizontal", shift_images(X_test, dx=shift)), ("Vertical", shift_images(X_test, dy=shift))]:
+        before = accuracy(model, X_shifted, y_test)
+        after = accuracy(aug_model, X_shifted, y_test)
+        print(f"{name} shift {shift:+d}: without augmentation {before:.3f}, with augmentation {after:.3f}")
